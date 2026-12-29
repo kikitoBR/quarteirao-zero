@@ -1,25 +1,67 @@
-# Quarteirao Zero na internet: entrega o jogo e cuida das salas (de 2 a 8 pessoas; quem cria escolhe). so usa o que ja vem no Python.
-# variaveis: PORT (8000), SENHA (para entrar no site; quem recebe o link de uma sala nao precisa dela), MAX_SALAS (20), MAX_JOGADORES (8, o maior limite que se pode escolher)
+# Quarteirao Zero na internet: entrega o jogo e cuida da sala, uma so e sempre aberta. so usa o que ja vem no Python.
+# variaveis: PORT (8000), SENHA (para entrar no site; quem recebe o link de convite nao precisa dela), MAX_JOGADORES (8), CONTAGEM (15 segundos antes da onda 1)
 import asyncio,base64,gzip,hashlib,hmac,html,json,os,re,secrets,sys,time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs
 AQUI=os.path.dirname(os.path.abspath(__file__)); SITE=os.path.join(AQUI,'site')
-PORTA=int(os.environ.get('PORT') or 8000); SENHA=os.environ.get('SENHA') or ''; MAX_SALAS=int(os.environ.get('MAX_SALAS') or 20); TETO=max(2,min(8,int(os.environ.get('MAX_JOGADORES') or 8))); LIM=24*1024; VAZIA=600
+PORTA=int(os.environ.get('PORT') or 8000); SENHA=os.environ.get('SENHA') or ''; TETO=max(1,min(8,int(os.environ.get('MAX_JOGADORES') or 8))); CONTAGEM=max(3,min(120,int(os.environ.get('CONTAGEM') or 15))); LIM=24*1024
 if not SENHA: SENHA=secrets.token_urlsafe(9); print('Variavel SENHA vazia. Senha sorteada para esta execucao:',SENHA,flush=True)
-SEGREDO=hashlib.sha256(('quarteirao'+SENHA).encode()).digest(); PASSE=hmac.new(SEGREDO,b'passe',hashlib.sha256).hexdigest()
+SEGREDO=hashlib.sha256(('quarteirao'+SENHA).encode()).digest(); PASSE=hmac.new(SEGREDO,b'passe',hashlib.sha256).hexdigest(); CONVITE=hmac.new(SEGREDO,b'convite',hashlib.sha256).hexdigest()[:20]
 TIPO={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json','.jpg':'image/jpeg','.bin':'application/octet-stream'}
-salas={}; arq={}; pag={}; tenta={}; conexoes=0
+arq={}; pag={}; tenta={}; conexoes=0
 def vezes(ip,que,maximo,seg):
     # ainda pode? conta quantas vezes este endereco fez isto na ultima janela de tempo
     a=time.time(); l=[t for t in tenta.get((ip,que),[]) if a-t<seg]; ok=len(l)<maximo
     if ok:l.append(a)
     tenta[(ip,que)]=l; return ok
 class Sala:
-    def __init__(s,maximo): s.max=maximo; s.chave=secrets.token_urlsafe(12); s.dono=secrets.token_urlsafe(18); s.gente={}; s.vazia=time.time()
+    # uma so, sempre aberta. olham: quem esta no menu. gente: quem entrou, por vaga. mestre: a vaga que comanda os zumbis
+    def __init__(s,maximo,conta): s.max=maximo; s.conta=conta; s.gente={}; s.olham=set(); s.mestre=None; s.fase='vazia'; s.onda=0; s.vez=0; s.link=''
     def avisa(s,**o):
         for u in list(s.gente.values()): u.manda('s'+json.dumps(o))
+    def resumo(s): return 's'+json.dumps({'t':'sala','max':s.max,'fase':s.fase,'onda':s.onda,'gente':[[n,s.gente[n].nome] for n in sorted(s.gente)],'link':s.link})
+    def conta_fora(s):
+        t=s.resumo()
+        for u in list(s.olham): u.manda(t)
+    def entra(s,u,nome):
+        n=next((i for i in range(s.max) if i not in s.gente),None)
+        if n is None: u.manda('s'+json.dumps({'t':'cheia'})); return
+        s.vez+=1; u.n=n; u.vez=s.vez; u.ult=time.time(); u.nome=re.sub(r'[\x00-\x1f\u200b-\u200f\u202a-\u202e]','',str(nome)).strip()[:16] or f'Jogador {n+1}'
+        s.olham.discard(u); s.gente[n]=u
+        if s.mestre is None: s.mestre=n; s.fase='conta'; s.onda=0
+        u.manda('s'+json.dumps({'t':'oi','eu':n,'max':s.max,'mestre':s.mestre,'conta':s.conta,'quem':[i for i in s.gente if i!=n]}))
+        for i,v in list(s.gente.items()):
+            if i!=n: v.manda('s'+json.dumps({'t':'entrou','n':n}))
+        s.conta_fora()
+    def sai(s,u):
+        if u.n is None or s.gente.get(u.n) is not u: return
+        n=u.n; del s.gente[n]; u.n=None
+        if not s.gente: s.mestre=None; s.fase='vazia'; s.onda=0          # ninguem: volta para o comeco
+        elif s.mestre==n: s.mestre=min(s.gente,key=lambda i:s.gente[i].vez)
+        s.avisa(t='saiu',n=n,mestre=s.mestre); s.conta_fora()
+    def vigia(s):
+        # o mestre parou de falar e os outros continuam: passa o comando adiante
+        a=time.time(); m=s.gente.get(s.mestre); l=[i for i,v in s.gente.items() if i!=s.mestre and a-v.ult<2]
+        if m and a-m.ult>7 and l: s.mestre=min(l,key=lambda i:s.gente[i].vez); s.avisa(t='mestre',n=s.mestre)
+    def recebe(s,u,t):
+        a=time.time()
+        if a-u.tq>1: u.tq=a; u.cota=0
+        u.cota+=1
+        if u.cota>400 or len(t)<2: return
+        if u.n is None:                               # no menu: so pode pedir para entrar
+            if t[0]=='{' and json.loads(t).get('entra'): s.entra(u,json.loads(t).get('nome',''))
+            return
+        u.ult=a
+        if t[0]=='s':
+            o=json.loads(t[1:])
+            if o.get('sai'): s.sai(u); s.olham.add(u); u.manda(s.resumo())
+            elif u.n==s.mestre and o.get('fase') in('conta','jogo'): s.fase=o['fase']; s.onda=max(0,min(999,int(o.get('onda') or 0))); s.conta_fora()
+            return
+        solto=t[1]=='~'; al=t[0]; msg=str(u.n)+t[2 if solto else 1:]
+        for i,v in list(s.gente.items()):
+            if i!=u.n and (al=='*' or al==str(i)): v.manda(msg,1,solto)
 class Um:
-    def __init__(s,w): s.w=w; s.n=None; s.cota=0; s.tq=time.time()
+    def __init__(s,w): s.w=w; s.n=None; s.nome=''; s.vez=0; s.ult=0; s.cota=0; s.tq=time.time()
     def manda(s,txt,op=1,solto=False):
         try:
             tr=s.w.transport
@@ -37,52 +79,30 @@ async def le(r):
     if n>LIM or not b&128: raise ValueError('mensagem')
     m=await r.readexactly(4); d=await r.readexactly(n); k=(m*(n//4+1))[:n]
     return a&0x80,a&15,(int.from_bytes(d,'big')^int.from_bytes(k,'big')).to_bytes(n,'big') if n else b''
-async def conversa(r,w,cab,S,link):
-    u=Um(w); g=S.gente
+async def conversa(r,w,cab):
+    u=Um(w)
     w.write(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+base64.b64encode(hashlib.sha1((cab['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()+'\r\n\r\n').encode())
+    S.olham.add(u); u.manda(S.resumo())
     try:
         junta=b''
         while True:
-            fim,op,d=await asyncio.wait_for(le(r),40)
+            fim,op,d=await asyncio.wait_for(le(r),25)
             if op==8: break
             if op==9: u.manda(d,10); continue
             if op==10: continue
             junta+=d
             if len(junta)>LIM: break
             if not fim: continue
-            t=junta.decode('utf8'); junta=b''
-            if u.n is None:                       # primeira mensagem: quem e
-                o=json.loads(t)
-                if secrets.compare_digest(str(o.get('dono','')).encode(),S.dono.encode()):
-                    v=g.pop(0,None); n=0
-                    if v: v.manda('s'+json.dumps({'t':'outra'})); v.w.close()
-                else:
-                    n=next((i for i in range(1,S.max) if i not in g),None)
-                    if n is None: u.manda('s'+json.dumps({'t':'cheia','max':S.max})); await asyncio.sleep(.3); break
-                u.n=n; g[n]=u; S.vazia=None
-                u.manda('s'+json.dumps({'t':'oi','eu':n,'max':S.max,'quem':[i for i in g if i!=n],'link':link if n==0 else None,'local':False,'lan':False}))
-                for i,v in list(g.items()):
-                    if i!=n: v.manda('s'+json.dumps({'t':'entrou','n':n}))
-                continue
-            ag=time.time()
-            if ag-u.tq>1: u.tq=ag; u.cota=0
-            u.cota+=1
-            if u.cota>400 or len(t)<2: continue
-            solto=t[1]=='~'; al=t[0]; msg=str(u.n)+t[2 if solto else 1:]
-            for i,v in list(g.items()):
-                if i!=u.n and (al=='*' or al==str(i)): v.manda(msg,1,solto)
-    except (asyncio.IncompleteReadError,asyncio.TimeoutError,ConnectionError,ValueError,OSError,AttributeError): pass
-    finally:
-        if u.n is not None and g.get(u.n) is u:
-            del g[u.n]; S.avisa(t='saiu',n=u.n)
-            if not g: S.vazia=time.time()
+            t=junta.decode('utf8'); junta=b''; S.recebe(u,t)
+    except (asyncio.IncompleteReadError,asyncio.TimeoutError,ConnectionError,ValueError,OSError,AttributeError,TypeError): pass
+    finally: S.olham.discard(u); S.sai(u)
+S=Sala(TETO,CONTAGEM)
 def pagina(corpo,titulo='Quarteirão Zero'):
     return ('<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>'+titulo+'</title><style>'
     '*{box-sizing:border-box;margin:0}body{min-height:100vh;display:flex;align-items:center;padding:8vw 6vw;background:#17161f;color:#f3eee4;font:17px/1.5 "Segoe UI",system-ui,sans-serif}main{width:min(460px,100%)}h1{font-size:54px;line-height:1;font-weight:800;letter-spacing:-.02em;margin-bottom:14px}p{color:#d6d0c6;margin-bottom:22px}'
     'button,.b{display:block;width:100%;text-align:center;text-decoration:none;font:700 18px "Segoe UI",system-ui,sans-serif;padding:14px 30px;border:0;border-radius:6px;background:#d8512f;color:#fff;cursor:pointer;margin-bottom:12px}button:hover{background:#ea6542}.b{background:#4a4656}.b:hover{background:#5b5669}:focus-visible{outline:3px solid #fff;outline-offset:3px}'
-    'label{display:block;margin-bottom:6px;color:#d6d0c6}input{width:100%;font:17px "Segoe UI",system-ui,sans-serif;padding:12px 14px;margin-bottom:14px;border:1px solid rgba(255,255,255,.22);border-radius:6px;background:rgba(0,0,0,.35);color:#fff}.e{color:#ff9a80}fieldset{border:0;padding:0;margin-bottom:18px}legend{padding:0;margin-bottom:8px;color:#d6d0c6}.q{display:flex;gap:6px}.q label{flex:1;margin:0;cursor:pointer}.q input{position:absolute;opacity:0;width:1px;height:1px;margin:0;padding:0}.q span{display:block;text-align:center;padding:10px 0;border-radius:6px;background:#2b2935;color:#fff;font-weight:700}.q label:hover span{background:#3b3847}.q input:checked+span{background:#f3eee4;color:#17161f}.q input:focus-visible+span{outline:3px solid #fff;outline-offset:3px}</style></head><body><main><h1>Quarteirão Zero</h1>'+corpo+'</main></body></html>').encode()
-INICIO='<p>Zumbis no bairro. Crie uma sala e mande o link para os amigos.</p><form method="post" action="/nova"><fieldset><legend>Limite de jogadores, contando você</legend><div class="q">'+''.join(f'<label><input type="radio" name="max" value="{i}"{" checked" if i==min(4,TETO) else ""}><span>{i}</span></label>' for i in range(2,TETO+1))+'</div></fieldset><button>Criar sala</button></form><a class="b" href="/jogar/">Jogar sozinho</a><p>Jogue no computador, com mouse e teclado.</p>'
-def pede_senha(erro=''): return pagina('<p>Digite a senha para entrar. Se você recebeu um link de sala, use o link: ele não pede senha.</p>'+(f'<p class="e">{html.escape(erro)}</p>' if erro else '')+'<form method="post" action="/entrar"><label for="s">Senha</label><input id="s" name="senha" type="password" autocomplete="current-password" autofocus required><button>Entrar</button></form>')
+    'label{display:block;margin-bottom:6px;color:#d6d0c6}input{width:100%;font:17px "Segoe UI",system-ui,sans-serif;padding:12px 14px;margin-bottom:14px;border:1px solid rgba(255,255,255,.22);border-radius:6px;background:rgba(0,0,0,.35);color:#fff}.e{color:#ff9a80}</style></head><body><main><h1>Quarteirão Zero</h1>'+corpo+'</main></body></html>').encode()
+def pede_senha(erro=''): return pagina('<p>Digite a senha para entrar. Se você recebeu um link de convite, use o link: ele não pede senha.</p>'+(f'<p class="e">{html.escape(erro)}</p>' if erro else '')+'<form method="post" action="/entrar"><label for="s">Senha</label><input id="s" name="senha" type="password" autocomplete="current-password" autofocus required><button>Entrar</button></form>')
 async def pede(r,w):
     global conexoes
     conexoes+=1
@@ -104,7 +124,7 @@ async def pede(r,w):
             tem=hmac.compare_digest((re.search(r'(?:^|;\s*)passe=([0-9a-f]+)',cab.get('cookie','')) or [0,''])[1],PASSE)
             if not re.fullmatch(r'[A-Za-z0-9.\-\[\]:]{1,120}',host): resp('400 Bad Request'); break
             propria=re.sub(r'^https?://','',cab.get('origin',''))==host
-            sala=re.fullmatch(r'/s/([\w-]{8,40})/(ws)?',url); S=salas.get(sala[1]) if sala else None
+            sala=re.fullmatch(r'/s/([\w-]{8,40})/',url)
             if met=='POST':
                 n=int(cab.get('content-length') or 0)
                 if n>2000 or not propria: resp('403 Forbidden'); break
@@ -113,27 +133,24 @@ async def pede(r,w):
                     if not vezes(ip,'senha',8,600): tela(pede_senha('Muitas tentativas. Espere 10 minutos.'),'429 Too Many Requests')
                     elif hmac.compare_digest((parse_qs(corpo).get('senha') or [''])[0].encode(),SENHA.encode()): tenta.pop((ip,'senha'),None); resp('303 See Other',Location='/',Set_Cookie=bis)
                     else: tela(pede_senha('Senha errada.'),'401 Unauthorized')
-                elif url=='/nova' and tem:
-                    if len(salas)>=MAX_SALAS or not vezes(ip,'sala',12,600): tela(pagina('<p>Há salas demais abertas agora. Tente de novo daqui a alguns minutos.</p><a class="b" href="/">Voltar</a>'),'429 Too Many Requests')
-                    else: m=(parse_qs(corpo).get('max') or [''])[0]; S=Sala(max(2,min(TETO,int(m))) if re.fullmatch('[0-9]',m) else min(4,TETO)); salas[S.chave]=S; resp('303 See Other',Location=f'/s/{S.chave}/#dono={S.dono}',Cache_Control='no-store')
                 else: resp('303 See Other',Location='/')
             elif met not in('GET','HEAD'): resp('405 Method Not Allowed'); break
             elif url=='/saude': resp('200 OK',b'ok',Content_Type='text/plain')
-            elif sala and sala[2]:
-                if not S or not propria or cab.get('upgrade','').lower()!='websocket' or 'sec-websocket-key' not in cab: resp('403 Forbidden'); break
-                await conversa(r,w,cab,S,f'{proto}://{host}/s/{S.chave}/'); break
-            elif sala:                            # quem tem o link da sala entra sem senha
-                if S: jogo(Set_Cookie=bis)
-                else: tela(pagina('<p>Esta sala já fechou. Peça um link novo para quem te convidou.</p><a class="b" href="/">Ir para o início</a>'),'404 Not Found')
+            elif url=='/ws':
+                if not tem or not propria or cab.get('upgrade','').lower()!='websocket' or 'sec-websocket-key' not in cab or len(S.olham)>=64: resp('403 Forbidden'); break
+                S.link=f'{proto}://{host}/s/{CONVITE}/'; await conversa(r,w,cab); break
+            elif sala:                            # quem tem o link de convite entra sem senha
+                if hmac.compare_digest(sala[1].encode(),CONVITE.encode()): resp('303 See Other',Location='/',Set_Cookie=bis,Cache_Control='no-store')
+                else: tela(pagina('<p>Este convite não vale mais. Peça um link novo para quem te chamou.</p><a class="b" href="/">Ir para o início</a>'),'404 Not Found')
             elif url.startswith('/a/') and url[3:] in arq:
                 b,z,t=arq[url[3:]]
                 if not tem: resp('403 Forbidden')
                 elif z and 'gzip' in cab.get('accept-encoding',''): resp('200 OK',z,Content_Type=t,Content_Encoding='gzip',Cache_Control='private, max-age=31536000, immutable',Vary='Accept-Encoding')
                 else: resp('200 OK',b,Content_Type=t,Cache_Control='private, max-age=31536000, immutable')
-            elif url=='/': tela(pagina(INICIO) if tem else pede_senha())
-            elif url=='/jogar/':
+            elif url=='/':
                 if tem: jogo()
-                else: resp('303 See Other',Location='/')
+                else: tela(pede_senha())
+            elif url=='/jogar/': resp('303 See Other',Location='/')
             else: tela(pagina('<p>Não há nada neste endereço.</p><a class="b" href="/">Ir para o início</a>'),'404 Not Found')
             await asyncio.wait_for(w.drain(),300)
     except Exception: pass
@@ -142,11 +159,11 @@ async def pede(r,w):
         try: w.close()
         except Exception: pass
 async def pulso():
+    vez=0
     while True:
-        await asyncio.sleep(12); a=time.time()
-        for k,S in list(salas.items()):
-            if S.vazia and a-S.vazia>VAZIA: del salas[k]; continue
-            for u in list(S.gente.values()): u.manda(b'',9)
+        await asyncio.sleep(2); a=time.time(); vez+=1; S.vigia()
+        if vez%4: continue
+        for u in[*S.gente.values(),*S.olham]: u.manda(b'',9)
         for k,l in list(tenta.items()):
             if not l or a-l[-1]>900: tenta.pop(k,None)
 def carrega():
