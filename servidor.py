@@ -16,7 +16,7 @@ def vezes(ip,que,maximo,seg):
     tenta[(ip,que)]=l; return ok
 class Sala:
     # uma so, sempre aberta. olham: quem esta no menu. gente: quem entrou, por vaga. mestre: a vaga que comanda os zumbis
-    def __init__(s,maximo,conta): s.max=maximo; s.conta=conta; s.gente={}; s.olham=set(); s.mestre=None; s.fase='vazia'; s.onda=0; s.vez=0; s.link=''
+    def __init__(s,maximo,conta): s.max=maximo; s.conta=conta; s.gente={}; s.olham=set(); s.mestre=None; s.fase='vazia'; s.onda=0; s.vez=0; s.link=''; s.quer=None; s.bom=0; s.tq=0; s.troca=0
     def avisa(s,**o):
         for u in list(s.gente.values()): u.manda('s'+json.dumps(o))
     def resumo(s): return 's'+json.dumps({'t':'sala','max':s.max,'fase':s.fase,'onda':s.onda,'gente':[[n,s.gente[n].nome] for n in sorted(s.gente)],'link':s.link})
@@ -26,7 +26,7 @@ class Sala:
     def entra(s,u,nome):
         n=next((i for i in range(s.max) if i not in s.gente),None)
         if n is None: u.manda('s'+json.dumps({'t':'cheia'})); return
-        s.vez+=1; u.n=n; u.vez=s.vez; u.ult=time.time(); u.nome=re.sub(r'[\x00-\x1f\u200b-\u200f\u202a-\u202e]','',str(nome)).strip()[:16] or f'Jogador {n+1}'
+        s.vez+=1; u.n=n; u.vez=s.vez; u.ult=time.time(); u.na=0; u.nome=re.sub(r'[\x00-\x1f\u200b-\u200f\u202a-\u202e]','',str(nome)).strip()[:16] or f'Jogador {n+1}'
         s.olham.discard(u); s.gente[n]=u
         if s.mestre is None: s.mestre=n; s.fase='conta'; s.onda=0
         u.manda('s'+json.dumps({'t':'oi','eu':n,'max':s.max,'mestre':s.mestre,'conta':s.conta,'quem':[i for i in s.gente if i!=n]}))
@@ -37,12 +37,23 @@ class Sala:
         if u.n is None or s.gente.get(u.n) is not u: return
         n=u.n; del s.gente[n]; u.n=None
         if not s.gente: s.mestre=None; s.fase='vazia'; s.onda=0          # ninguem: volta para o comeco
-        elif s.mestre==n: s.mestre=min(s.gente,key=lambda i:s.gente[i].vez)
+        elif s.mestre==n: s.mestre=s.melhor(s.gente)
+        s.quer=None; s.bom=0
         s.avisa(t='saiu',n=n,mestre=s.mestre); s.conta_fora()
+    # demora de cada um ate aqui (ms) mais um peso se o PC nao da conta do jogo. sem medida ainda: conta como 200
+    def custo(s,i):
+        v=s.gente[i]; return v.ms+max(0,45-v.fps)*8 if v.na>=5 else 200
+    def melhor(s,l): return min(l,key=lambda i:(s.custo(i)//40,s.gente[i].vez))
     def vigia(s):
         # o mestre parou de falar e os outros continuam: passa o comando adiante
         a=time.time(); m=s.gente.get(s.mestre); l=[i for i,v in s.gente.items() if i!=s.mestre and a-v.ult<2]
-        if m and a-m.ult>7 and l: s.mestre=min(l,key=lambda i:s.gente[i].vez); s.avisa(t='mestre',n=s.mestre)
+        if m and a-m.ult>7 and l: s.mestre=s.melhor(l); s.quer=None; s.bom=0; s.troca=a; s.avisa(t='mestre',n=s.mestre); return
+        # alguem com conexao ou PC bem melhor: pede ao mestre que passe o comando na primeira folga
+        if s.quer is not None and a-s.tq>40: s.quer=None
+        l=[i for i in l if s.gente[i].na>=5 and a-s.gente[i].tp<4]
+        if not m or m.na<5 or not l or s.quer is not None or a-s.troca<60: return
+        n=min(l,key=s.custo); s.bom=s.bom+1 if s.custo(s.mestre)-s.custo(n)>40 and s.custo(s.mestre)>1.35*s.custo(n) else 0
+        if s.bom>=3: s.bom=0; s.quer=n; s.tq=a; m.manda('s'+json.dumps({'t':'passa','n':n}))
     def recebe(s,u,t):
         a=time.time()
         if a-u.tq>1: u.tq=a; u.cota=0
@@ -55,13 +66,19 @@ class Sala:
         if t[0]=='s':
             o=json.loads(t[1:])
             if o.get('sai'): s.sai(u); s.olham.add(u); u.manda(s.resumo())
+            elif 'pi' in o:                           # medida de ping: devolve na hora, com a de todos
+                u.tp=a; u.na+=1; u.ms=max(0,min(9999,int(o.get('ms') or 0))); u.fps=max(1,min(240,int(o.get('q') or 60))); u.manda('s'+json.dumps({'t':'po','i':int(o['pi']),'ms':[[i,v.ms] for i,v in s.gente.items() if v.na>1]}))
+            elif 'passa' in o:
+                if u.n==s.mestre and s.quer is not None and o['passa']==s.quer and s.quer in s.gente: s.mestre=s.quer; s.troca=a; s.avisa(t='mestre',n=s.mestre)
+                else: u.manda('s'+json.dumps({'t':'mestre','n':s.mestre}))
+                s.quer=None
             elif u.n==s.mestre and o.get('fase') in('conta','jogo'): s.fase=o['fase']; s.onda=max(0,min(999,int(o.get('onda') or 0))); s.conta_fora()
             return
         solto=t[1]=='~'; al=t[0]; msg=str(u.n)+t[2 if solto else 1:]
         for i,v in list(s.gente.items()):
             if i!=u.n and (al=='*' or al==str(i)): v.manda(msg,1,solto)
 class Um:
-    def __init__(s,w): s.w=w; s.n=None; s.nome=''; s.vez=0; s.ult=0; s.cota=0; s.tq=time.time()
+    def __init__(s,w): s.w=w; s.n=None; s.nome=''; s.vez=0; s.ult=0; s.cota=0; s.tq=time.time(); s.ms=0; s.fps=60; s.na=0; s.tp=0
     def manda(s,txt,op=1,solto=False):
         try:
             tr=s.w.transport
